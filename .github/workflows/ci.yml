@@ -1,0 +1,108 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  site:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check required site files
+        run: |
+          test -s index.html
+          test -s 404.html
+          test -s robots.txt
+          test -s sitemap.xml
+      - name: Validate HTML with Python standard library
+        run: |
+          python3 - <<'PY'
+          from html.parser import HTMLParser
+          from pathlib import Path
+          from urllib.parse import urlparse, unquote
+          import sys
+          import xml.etree.ElementTree as ET
+
+          errors = []
+
+          class Checker(HTMLParser):
+              VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+              def __init__(self, path):
+                  super().__init__(convert_charrefs=True)
+                  self.path = path
+                  self.stack = []
+                  self.refs = []
+                  self.title = ""
+                  self.in_title = False
+              def handle_starttag(self, tag, attrs):
+                  attrs = dict(attrs)
+                  for key in ("href", "src"):
+                      if attrs.get(key):
+                          self.refs.append(attrs[key])
+                  if tag == "title":
+                      self.in_title = True
+                  if tag not in self.VOID:
+                      self.stack.append(tag)
+              def handle_startendtag(self, tag, attrs):
+                  attrs = dict(attrs)
+                  for key in ("href", "src"):
+                      if attrs.get(key):
+                          self.refs.append(attrs[key])
+              def handle_endtag(self, tag):
+                  if tag == "title":
+                      self.in_title = False
+                  if tag in self.VOID:
+                      return
+                  if not self.stack or self.stack[-1] != tag:
+                      errors.append(f"{self.path}: mismatched closing tag </{tag}>")
+                      if tag in self.stack:
+                          while self.stack and self.stack[-1] != tag:
+                              self.stack.pop()
+                          if self.stack:
+                              self.stack.pop()
+                  else:
+                      self.stack.pop()
+              def handle_data(self, data):
+                  if self.in_title:
+                      self.title += data
+
+          for name in ("index.html", "404.html"):
+              path = Path(name)
+              text = path.read_text(encoding="utf-8")
+              if not text.lstrip().lower().startswith("<!doctype html"):
+                  errors.append(f"{name}: missing HTML doctype")
+              parser = Checker(path)
+              parser.feed(text)
+              parser.close()
+              if parser.stack:
+                  errors.append(f"{name}: unclosed tags: {', '.join(parser.stack)}")
+              if not parser.title.strip():
+                  errors.append(f"{name}: missing or empty <title>")
+              for ref in parser.refs:
+                  parsed = urlparse(ref)
+                  if parsed.scheme or parsed.netloc or ref.startswith(("#", "mailto:", "tel:", "data:", "javascript:")):
+                      continue
+                  target = unquote(parsed.path).lstrip("/")
+                  if not target:
+                      continue
+                  candidate = Path(target)
+                  if candidate.is_dir():
+                      candidate = candidate / "index.html"
+                  if not candidate.exists():
+                      errors.append(f"{name}: missing local target {ref}")
+
+          try:
+              ET.parse("sitemap.xml")
+          except ET.ParseError as exc:
+              errors.append(f"sitemap.xml: invalid XML: {exc}")
+
+          if errors:
+              print("\n".join(errors))
+              sys.exit(1)
+          print("HTML structure, titles, local references, and sitemap XML are valid.")
+          PY
